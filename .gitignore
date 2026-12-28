@@ -20,3 +20,6 @@ __pycache__/
 dbt/target/
 dbt/logs/
 dbt/dbt_packages/
+
+# Claude
+CLAUDE.md
