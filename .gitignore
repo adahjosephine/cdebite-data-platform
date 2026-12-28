@@ -22,4 +22,4 @@ dbt/logs/
 dbt/dbt_packages/
 
 # Claude
-CLAUDE.md
+CLAUDE.md*.tfplan
