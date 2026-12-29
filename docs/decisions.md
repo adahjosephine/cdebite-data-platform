@@ -12,7 +12,7 @@ what changed.
 | Milestone | Scope | Decisions |
 |---|---|---|
 | M0 | Platform | D-M0-1 |
-| M1 | Foundation: Terraform, state, raw storage | D-M1-1 |
+| M1 | Foundation: Terraform, state, raw storage | D-M1-1 to D-M1-2 |
 | M2 | Ingestion | D-M2-1 to D-M2-4 |
 
 ---
@@ -54,7 +54,7 @@ where Terraform keeps its state, and which identity Terraform acts as.
 |---|---|
 | **europe-west3 (Frankfurt)** | **Chosen.** Closest to the bootcamp S3 source data (eu-central-1, Frankfurt), so raw data travels the shortest distance. In the EU. |
 | europe-southwest1 (Madrid) | Closest to CDEBite's Portuguese customers, but the data comes from Frankfurt, not from customers directly. |
-| europe-west2 (London) | Closest to me, which does not matter to the platform. |
+
 
 ### Options considered: Terraform identity
 | Option | Assessment |
@@ -93,6 +93,49 @@ where Terraform keeps its state, and which identity Terraform acts as.
 - BigQuery locations: https://cloud.google.com/bigquery/docs/locations
 - Terraform `lifecycle` meta-argument (`prevent_destroy`): https://developer.hashicorp.com/terraform/language/meta-arguments/lifecycle
 
+## D-M1-2: Raw data lake bucket
+
+### Context
+Every source lands raw, unprocessed Parquet in one place before it is loaded
+into the warehouse (the brief's raw layer). The Terraform state bucket from
+D-M1-1 holds only Terraform's state, so data needs a bucket of its own. The
+infrastructure for the platform lives in `terraform/main`, whose state is
+stored remotely in the D-M1-1 bucket under the `main` prefix.
+
+### Options considered
+| Setting | Options | Chosen | Why |
+|---|---|---|---|
+| Storage class | Standard, Nearline, Coldline, Archive | **Standard** | Raw files are read often by BigQuery and dbt while the platform is built; colder classes charge per read and have minimum storage periods. |
+| Versioning | On, off | **On** | Raw is append-only (D-M2-2): nothing should ever be overwritten or deleted. If it happens by mistake, the previous version is recoverable. |
+| Old versions kept for | Forever, a fixed period | **30 days** after being replaced or deleted | Keeps the safety net without paying to store old copies indefinitely. 30 days is well beyond how quickly a mistake would be noticed. |
+| Protect from deletion (`prevent_destroy`) | Yes, no | **No** | The bucket must be deletable with `terraform destroy` when the project ends, to stop costs on the shared billing account (D-M0-1). |
+
+### Decision
+A bucket named `cdebite-lake-raw-josephine2468` in `europe-west3`, created
+in `terraform/main` with the settings above, plus uniform bucket-level
+access and public access prevention enforced (as in D-M1-1). Terraform
+outputs its name and its URL (`gs://cdebite-lake-raw-josephine2468`) for
+use by later milestones.
+
+### Trade-offs accepted
+- Standard costs more per GB than colder classes; at this data size the
+  difference is pennies.
+- A mistaken overwrite or deletion is recoverable for 30 days only.
+
+### Principles applied
+- **Plan for failure:** versioning makes accidental overwrites and deletions
+  recoverable.
+- **Embrace FinOps:** old versions are removed automatically after 30 days.
+- **Make reversible decisions:** no deletion protection, so the whole
+  platform can be removed cleanly at the end.
+- **Prioritise security:** private by design (uniform access, public access
+  prevention).
+
+### References
+- `google_storage_bucket` resource (arguments, `lifecycle_rule`): https://registry.terraform.io/providers/hashicorp/google/latest/docs/resources/storage_bucket
+- Storage classes: https://cloud.google.com/storage/docs/storage-classes
+- Object versioning: https://cloud.google.com/storage/docs/object-versioning
+- Object Lifecycle Management: https://cloud.google.com/storage/docs/lifecycle
 ---
 
 # M2: Ingestion
@@ -374,3 +417,4 @@ is in [archive/aws/](../archive/aws/). It was never deployed.
 | Terraform state | S3 bucket, native lock file | GCS bucket, native locking | D-M1-1 |
 | Terraform identity | IAM Identity Center user | Own Google login (ADC), temporary | D-M1-1 |
 | Raw storage destination for Airbyte | S3 | Cloud Storage (GCS) | D-M2-1 |
+| Raw bucket, old versions kept | 90 days (S3) | 30 days (GCS) | D-M1-2 |
