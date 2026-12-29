@@ -11,6 +11,7 @@ data/
 .terraform/
 *.tfstate
 *.tfstate.*
+*.tfplan
 
 # python
 __pycache__/
@@ -22,4 +23,5 @@ dbt/logs/
 dbt/dbt_packages/
 
 # Claude
-CLAUDE.md*.tfplan
+CLAUDE.md
+
