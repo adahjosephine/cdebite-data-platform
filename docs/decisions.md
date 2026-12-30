@@ -13,7 +13,7 @@ what changed.
 |---|---|---|
 | M0 | Platform | D-M0-1 |
 | M1 | Foundation: Terraform, state, raw storage | D-M1-1 to D-M1-2 |
-| M2 | Ingestion | D-M2-1 to D-M2-4 |
+| M2 | Ingestion | D-M2-1 to D-M2-6 |
 
 ---
 
@@ -168,8 +168,7 @@ small set of sources, option A below would be the better choice.
 - All three sources are ingested through Airbyte (self-hosted, installed
   with `abctl`) to the GCS raw bucket in Parquet.
 - Airflow orchestrates: it triggers each Airbyte connection, then runs dbt.
-- The Airbyte version is pinned to a release after the 25 November 2026
-  platform-image advisory.
+
 
 ### Idempotency design
 Airbyte does not make repeated runs safe by itself: Airflow's documentation
@@ -403,6 +402,119 @@ The brief says the sheets are static, and the file is tiny, so: full reload
 each run. History is already inside the data (validity dates), so the
 pipeline does not need to build it.
 
+## D-M2-5: Where Airbyte runs during development
+
+### Context
+D-M2-1 chose self-hosted Airbyte. Before paying for cloud compute, the
+connection from source to raw bucket had to be proven to work.
+
+### Options considered
+| Option | Assessment |
+|---|---|
+| **A. My laptop (WSL, Docker Desktop, `abctl local install`)** | **Chosen until M6.** No cost; fastest start. WSL has 15 GB memory and 8 CPUs, above Airbyte's recommended 4 CPUs and 8 GB. |
+| B. A Compute Engine VM now | Runs without my laptop, but bills from day one and needs a VM, network and remote access before any data has moved. |
+
+### Decision
+Airbyte runs locally on my laptop, so each connection can be confirmed to
+transfer data correctly from source to raw bucket. In M6, once all sources
+work, Airbyte moves to a VM together with Airflow, with fresh keys for its
+service accounts (D-M2-6). Airbyte is pinned to Helm chart **2.6.1**
+(after the 25 November 2026 advisory, D-M2-1), installed with
+`abctl local install --chart-version 2.6.1`.
+
+### Trade-offs accepted
+- Syncs run only while my laptop is on; there is no unattended schedule until M6.
+- Connections are recreated on the VM in M6, from the settings documented in the README.
+- Company practice: development on a laptop is common, production on one is
+  not, and many companies forbid real customer data on personal machines.
+  This is acceptable here because the bootcamp's CDEBite data is synthetic.
+
+### Principles applied
+- **Embrace FinOps:** no compute cost until the pipeline is proven.
+- **Make reversible decisions:** the raw layer contract (Parquet, same
+  bucket and paths) is the same wherever Airbyte runs.
+
+### References
+- Airbyte quickstart (resources, `abctl`): https://docs.airbyte.com/using-airbyte/getting-started/oss-quickstart
+
+## D-M2-6: Identities for Airbyte
+
+### Context
+Airbyte needs to read the Google Sheets and write to the raw bucket. Airbyte's
+GCS destination accepts HMAC keys only; its Google Sheets source accepts a
+service account key.
+
+### Options considered
+| Option | Assessment |
+|---|---|
+| One service account for both jobs | Not chosen: permissions belong to the account, not the key, so a leaked Sheets key could also write to the lake. |
+| **Two service accounts, one job each** | **Chosen:** each credential can do exactly one thing. |
+
+### Decision
+Two service accounts, created by Terraform (`terraform/main/iam.tf`):
+- **`airbyte-sheets-reader`** calls the Google Sheets API. It has **no roles
+  in the project**; its only access is the four sheets shared with it as
+  Viewer. Google checks each request against those shares. Credential: a
+  JSON key, pasted into each Airbyte source.
+- **`airbyte-lake-writer`** writes the Parquet files Airbyte produces to the
+  raw bucket. It has **Storage Object User on the lake bucket only**: create,
+  read, list and delete objects (Airbyte's connection check writes and
+  deletes a probe file). Credential: an HMAC key, pasted into the Airbyte
+  destination.
+
+Keys are created with `gcloud`, not Terraform, so secrets never enter
+Terraform state. The JSON key is stored outside the repository in
+`~/.secrets` (readable by my user only); the HMAC secret is held only by
+Airbyte.
+
+### Access flow
+
+    GCP PROJECT josephine2468  (created and permissions set by Terraform)
+    │
+    ├── APIs switched on:  iam, sheets
+    │
+    ├── airbyte-sheets-reader   (service account, NO project roles)
+    │     └── credential: JSON key  ──► pasted into each Airbyte SOURCE
+    │
+    ├── airbyte-lake-writer     (service account)
+    │     ├── role: Storage Object User on the lake bucket ONLY
+    │     └── credential: HMAC key  ──► pasted into the Airbyte DESTINATION
+    │
+    └── cdebite-lake-raw-josephine2468   (bucket)
+
+    GOOGLE DRIVE (outside GCP)
+    └── 4 sheets, each SHARED with airbyte-sheets-reader as Viewer
+
+    THE FLOW WHEN YOU CLICK "SYNC NOW"
+
+     Google Sheet ──(1)──► Airbyte ──(2)──► lake bucket
+     (shared with          (laptop)         airbyte/google_sheets/<table>/<date>_<epoch>_0.parquet
+      the reader)
+
+     (1) READ:  Airbyte calls the Sheets API as airbyte-sheets-reader (JSON key).
+                Google checks: is the sheet shared with this identity? → yes → rows returned.
+     (2) WRITE: Airbyte converts rows to Parquet, adds _airbyte_* columns, and uploads
+                as airbyte-lake-writer (HMAC key).
+                Google checks: does this identity have a role on this bucket? → yes → file stored.
+
+### Trade-offs accepted
+- Long-lived keys exist (Airbyte's connectors require them). They are deleted
+  and recreated when Airbyte moves to the VM in M6, and deleted at project end.
+- Two accounts and two keys to manage instead of one.
+
+### Principles applied
+- **Prioritise security:** least privilege; one job per identity; no secrets
+  in Terraform state or Git.
+- **Make reversible decisions:** keys can be rotated without changing any
+  infrastructure.
+
+### References
+- Airbyte GCS destination (HMAC only, required role, probe file): https://docs.airbyte.com/integrations/destinations/gcs
+- Airbyte Google Sheets source: https://docs.airbyte.com/integrations/sources/google-sheets
+- HMAC keys: https://cloud.google.com/storage/docs/authentication/managing-hmackeys
+- Service account keys: https://cloud.google.com/iam/docs/keys-create-delete
+- `google_storage_bucket_iam_member`: https://registry.terraform.io/providers/hashicorp/google/latest/docs/resources/storage_bucket_iam
+
 ---
 
 # Reference: AWS design → GCP
@@ -418,3 +530,5 @@ is in [archive/aws/](../archive/aws/). It was never deployed.
 | Terraform identity | IAM Identity Center user | Own Google login (ADC), temporary | D-M1-1 |
 | Raw storage destination for Airbyte | S3 | Cloud Storage (GCS) | D-M2-1 |
 | Raw bucket, old versions kept | 90 days (S3) | 30 days (GCS) | D-M1-2 |
+| Where Airbyte runs | EC2 instance, with Airflow | Laptop until M6, then a VM | D-M2-5 |
+| Airbyte credentials | Secrets in SSM Parameter Store | Two service accounts; keys created with gcloud | D-M2-6 |
